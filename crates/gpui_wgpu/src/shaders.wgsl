@@ -101,6 +101,8 @@ struct GammaParams {
 @group(2) @binding(1) var s_sprite: sampler;
 
 const M_PI_F: f32 = 3.1415926;
+const M_SQRT1_2_F: f32 = 0.70710678;
+const M_LN2_F: f32 = 0.69314718;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
@@ -366,6 +368,52 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
+// `quad_sdf` for corners smoothed by `corner_smoothing`.
+fn quad_sdf_smooth(point: vec2<f32>, bounds: Bounds, corner_radii: Corners, corner_smoothing: f32) -> f32 {
+    let half_size = bounds.size / 2.0;
+    let center = bounds.origin + half_size;
+    let center_to_point = point - center;
+    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
+    let corner_to_point = abs(center_to_point) - half_size;
+    if (corner_smoothing <= 0.0 || corner_radius == 0.0) {
+        return quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
+    }
+    let corner = smooth_corner(corner_radius, corner_smoothing, half_size);
+    return smooth_corner_sdf(corner_to_point + corner.extent, corner.extent, corner.exponent);
+}
+
+struct SmoothCorner {
+    extent: vec2<f32>,
+    exponent: f32,
+}
+
+// A smoothed corner's curve starts `1 + corner_smoothing` times its radius from
+// the corner, as far as each side has room, and is a superellipse through the
+// point the circular corner passes at 45 degrees. Its curvature rises from zero
+// at the sides instead of jumping to 1 / radius.
+fn smooth_corner(corner_radius: f32, corner_smoothing: f32, half_size: vec2<f32>) -> SmoothCorner {
+    let extent = max(vec2<f32>(corner_radius),
+                     min(vec2<f32>(corner_radius * (1.0 + corner_smoothing)), half_size));
+    let midpoint = (1.0 - M_SQRT1_2_F) * corner_radius / sqrt(extent.x * extent.y);
+    return SmoothCorner(extent, M_LN2_F / -log(1.0 - midpoint));
+}
+
+// Signed distance to a superellipse corner whose center is at the origin, with
+// `extent` as its semi-axes. Near the edge, the implicit function's value is
+// divided by its gradient's length to give a distance in pixels.
+fn smooth_corner_sdf(corner_center_to_point: vec2<f32>, extent: vec2<f32>, exponent: f32) -> f32 {
+    if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+        return max(corner_center_to_point.x - extent.x, corner_center_to_point.y - extent.y);
+    }
+    let q = corner_center_to_point / extent;
+    let q_n = pow(q, vec2<f32>(exponent));
+    let sum = q_n.x + q_n.y;
+    let f = pow(sum, 1.0 / exponent);
+    // (q / f)^(exponent - 1) / extent, without two more `pow`s.
+    let gradient = q_n * f / (q * sum * extent);
+    return (f - 1.0) / length(gradient);
+}
+
 fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
     if (corner_radius == 0.0) {
         // Fast path for unrounded corners.
@@ -525,6 +573,10 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+    corner_smoothing: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 fn has_rounded_corners(corner_radii: Corners) -> bool {
@@ -618,6 +670,17 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Radius of the nearest corner
     let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
 
+    // How far the nearest corner's curve reaches along each side, and the
+    // superellipse exponent of a smoothed corner.
+    let smoothed = quad.corner_smoothing > 0.0 && corner_radius > 0.0;
+    var corner_extent = vec2<f32>(corner_radius);
+    var corner_exponent = 2.0;
+    if (smoothed) {
+        let corner = smooth_corner(corner_radius, quad.corner_smoothing, half_size);
+        corner_extent = corner.extent;
+        corner_exponent = corner.exponent;
+    }
+
     // Width of the nearest borders
     let border = vec2<f32>(
         select(
@@ -641,7 +704,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     // Vector from the point to the center of the rounded corner's circle, also
     // mirrored into bottom right quadrant.
-    let corner_center_to_point = corner_to_point + corner_radius;
+    let corner_center_to_point = corner_to_point + corner_extent;
 
     // Whether the nearest point on the border is rounded
     let is_near_rounded_corner =
@@ -674,7 +737,12 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     // Signed distance of the point to the outside edge of the quad's border. It
     // is positive outside this edge, and negative inside.
-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    var outer_sdf: f32;
+    if (smoothed) {
+        outer_sdf = smooth_corner_sdf(corner_center_to_point, corner_extent, corner_exponent);
+    } else {
+        outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    }
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and
@@ -695,6 +763,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     } else if (reduced_border.x == reduced_border.y) {
         // Fast path for circular inner edge.
         inner_sdf = -(outer_sdf + reduced_border.x);
+    } else if (smoothed) {
+        let inner_extent = max(vec2<f32>(0.001), corner_extent - reduced_border);
+        inner_sdf = -smooth_corner_sdf(corner_center_to_point, inner_extent, corner_exponent);
     } else {
         let ellipse_radii = max(vec2<f32>(0.0), corner_radius - reduced_border);
         inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
@@ -1009,7 +1080,7 @@ struct Shadow {
     shape_corner_radii: Corners,
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
-    pad: u32, // align to 8 bytes
+    corner_smoothing: f32,
 }
 
 struct ShadowVarying {
@@ -1111,7 +1182,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        let distance = quad_sdf_smooth(input.position.xy, shadow.shape_bounds,
+                                       shadow.shape_corner_radii, shadow.corner_smoothing);
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
@@ -1124,7 +1196,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        let element_distance = quad_sdf_smooth(input.position.xy, shadow.bounds,
+                                               shadow.corner_radii, shadow.corner_smoothing);
         alpha *= saturate(0.5 - element_distance);
     }
 

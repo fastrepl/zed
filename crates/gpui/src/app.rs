@@ -975,6 +975,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) corner_smoothing: f32,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1094,6 +1095,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                corner_smoothing: 0.,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1418,6 +1420,20 @@ impl App {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
+            self.refresh_windows();
+        }
+    }
+
+    /// The smoothing of rounded corners for elements that don't set their own, see
+    /// [`crate::PaintQuad::corner_smoothing`].
+    pub fn corner_smoothing(&self) -> f32 {
+        self.corner_smoothing
+    }
+
+    /// Sets the smoothing of rounded corners for elements that don't set their own.
+    pub fn set_corner_smoothing(&mut self, corner_smoothing: f32) {
+        if self.corner_smoothing != corner_smoothing {
+            self.corner_smoothing = corner_smoothing;
             self.refresh_windows();
         }
     }

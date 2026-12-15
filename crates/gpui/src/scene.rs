@@ -749,6 +749,10 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    /// How far each rounded corner's continuous curve extends past its radius along the
+    /// sides, as a fraction of the radius. 0 draws circular corners.
+    pub corner_smoothing: f32,
+    pub pad: [u32; 3], // align to 16 bytes
 }
 
 impl From<Quad> for Primitive {
@@ -789,7 +793,8 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    /// The [`Quad::corner_smoothing`] of the shape and the element.
+    pub corner_smoothing: f32,
 }
 
 impl From<Shadow> for Primitive {

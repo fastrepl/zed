@@ -742,6 +742,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the smoothing of this element's rounded corners, see
+    /// [`crate::PaintQuad::corner_smoothing`].
+    fn corner_smoothing(mut self, corner_smoothing: f32) -> Self {
+        self.style().corner_smoothing = Some(corner_smoothing);
+        self
+    }
+
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);

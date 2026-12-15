@@ -4926,6 +4926,7 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
@@ -4954,7 +4955,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
-                pad: 0,
+                corner_smoothing,
             });
         }
     }
@@ -4966,6 +4967,7 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
@@ -4999,7 +5001,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                pad: 0,
+                corner_smoothing,
             });
         }
     }
@@ -5025,7 +5027,16 @@ impl Window {
             )
         };
 
-        let radii = &quad.corner_radii;
+        // A smoothed corner's curve stays outside the circular arc of its full extent.
+        let extent = |radius: ScaledPixels| {
+            if quad.corner_smoothing > 0. {
+                let room = size.width.max(size.height) / 2.;
+                (radius * (1. + quad.corner_smoothing)).min(room).max(radius)
+            } else {
+                radius
+            }
+        };
+        let radii = &quad.corner_radii.map(|radius| extent(*radius));
         let widths = &quad.border_widths;
         let top_left = corner_inset(radii.top_left, widths.left, widths.top);
         let top_right = corner_inset(radii.top_right, widths.right, widths.top);
@@ -5070,6 +5081,8 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            corner_smoothing: quad.corner_smoothing.max(0.),
+            pad: [0; 3],
         };
         self.insert_quad(quad);
     }
@@ -8257,9 +8270,21 @@ pub struct PaintQuad {
     pub border_color: Hsla,
     /// The style of the quad's borders.
     pub border_style: BorderStyle,
+    /// How far each rounded corner's continuous curve extends past its radius along the sides,
+    /// as a fraction of the radius. 0 draws circular corners; about 0.6 matches the system's
+    /// continuous corners on Apple platforms.
+    pub corner_smoothing: f32,
 }
 
 impl PaintQuad {
+    /// Sets the corner smoothing of the quad. See [`PaintQuad::corner_smoothing`].
+    pub fn corner_smoothing(self, corner_smoothing: f32) -> Self {
+        PaintQuad {
+            corner_smoothing,
+            ..self
+        }
+    }
+
     /// Sets the corner radii of the quad.
     pub fn corner_radii(self, corner_radii: impl Into<Corners<Pixels>>) -> Self {
         PaintQuad {
@@ -8309,6 +8334,7 @@ pub fn quad(
         border_widths: border_widths.into(),
         border_color: border_color.into(),
         border_style,
+        corner_smoothing: 0.,
     }
 }
 
@@ -8321,6 +8347,7 @@ pub fn fill(bounds: impl Into<Bounds<Pixels>>, background: impl Into<Background>
         border_widths: (0.).into(),
         border_color: transparent_black(),
         border_style: BorderStyle::default(),
+        corner_smoothing: 0.,
     }
 }
 
@@ -8337,6 +8364,7 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+        corner_smoothing: 0.,
     }
 }
 
