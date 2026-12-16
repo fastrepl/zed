@@ -3668,6 +3668,25 @@ impl Window {
         edges.map(|e| self.snap_stroke(*e))
     }
 
+    fn snapped_corner_radii(
+        &self,
+        radii: Corners<Pixels>,
+        size: Size<Pixels>,
+        snapped: Size<ScaledPixels>,
+        smoothing: f32,
+    ) -> Corners<ScaledPixels> {
+        let scale = self.scale_factor();
+        let full = size.width.min(size.height) / 2.;
+        let snapped_full = snapped.width.min(snapped.height) / 2.;
+        radii.map(|radius| {
+            if smoothing > 0. && full > Pixels::ZERO && *radius == full {
+                snapped_full
+            } else {
+                radius.scale(scale)
+            }
+        })
+    }
+
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
@@ -4953,7 +4972,12 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: self.snapped_corner_radii(
+                    corner_radii,
+                    bounds.size,
+                    shape_bounds.size,
+                    corner_smoothing,
+                ),
                 inset: false.into(),
                 corner_smoothing,
             });
@@ -4976,12 +5000,18 @@ impl Window {
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
-        let element_corner_radii = corner_radii.scale(scale_factor);
+        let element_corner_radii = self.snapped_corner_radii(
+            corner_radii,
+            bounds.size,
+            element_bounds.size,
+            corner_smoothing,
+        );
         for shadow in shadows {
             if !shadow.inset {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let shape_bounds = self.cover_bounds(hole);
             // Clamp at zero so a large spread can't produce negative radii, which would
             // break the SDF in the shader.
             let zero = Pixels::ZERO;
@@ -4998,8 +5028,13 @@ impl Window {
                 content_mask,
                 corner_radii: element_corner_radii,
                 color: shadow.color.opacity(opacity),
-                shape_bounds: self.cover_bounds(hole),
-                shape_corner_radii: hole_corner_radii.scale(scale_factor),
+                shape_bounds,
+                shape_corner_radii: self.snapped_corner_radii(
+                    hole_corner_radii,
+                    hole.size,
+                    shape_bounds.size,
+                    corner_smoothing,
+                ),
                 inset: true.into(),
                 corner_smoothing,
             });
@@ -5080,7 +5115,12 @@ impl Window {
             content_mask: self.snapped_content_mask(),
             background: quad.background.opacity(opacity),
             border_color: quad.border_color.opacity(opacity),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            corner_radii: self.snapped_corner_radii(
+                quad.corner_radii,
+                quad.bounds.size,
+                snapped_bounds.size,
+                quad.corner_smoothing,
+            ),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
             corner_smoothing: quad.corner_smoothing.max(0.),
@@ -10173,6 +10213,37 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(250));
         cx.executor().run_until_parked();
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
+    }
+
+    #[gpui::test]
+    fn fractional_pills_keep_their_full_radius_after_pixel_snapping(cx: &mut TestAppContext) {
+        struct Pill;
+
+        impl Render for Pill {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        let bounds = Bounds::new(Point::default(), size(px(8.), px(1.6)));
+                        window.paint_quad(
+                            crate::fill(bounds, crate::red())
+                                .corner_radii(px(0.8))
+                                .corner_smoothing(0.6),
+                        );
+                        let quad = window.next_frame.scene.quads.last().expect("painted pill");
+                        assert_eq!(quad.corner_radii.top_left, quad.bounds.size.height / 2.);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let window = cx.add_window(|_, _| Pill);
+        for scale in [1., 1.25, 1.5, 2.] {
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("draw pill");
+        }
     }
 
     #[gpui::test]
