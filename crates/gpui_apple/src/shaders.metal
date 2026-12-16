@@ -144,7 +144,8 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // How far the nearest corner's curve reaches along each side, and the
   // superellipse exponent of a smoothed corner.
-  bool smoothed = quad.corner_smoothing > 0.0 && corner_radius > 0.0;
+  bool smoothed = quad.corner_smoothing > 0.0 && corner_radius > 0.0 &&
+                  corner_radius < min(half_size.x, half_size.y);
   float2 corner_extent = float2(corner_radius);
   float corner_exponent = 2.0;
   if (smoothed) {
@@ -1186,7 +1187,8 @@ float quad_sdf_smooth(float2 point, Bounds_ScaledPixels bounds,
     float2 center_to_point = point - center;
     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
     float2 corner_to_point = fabs(center_to_point) - half_size;
-    if (corner_smoothing <= 0.0 || corner_radius == 0.0) {
+    if (corner_smoothing <= 0.0 || corner_radius <= 0.0 ||
+        corner_radius >= min(half_size.x, half_size.y)) {
         return quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
     }
     SmoothCorner corner = smooth_corner(corner_radius, corner_smoothing, half_size);
@@ -1200,13 +1202,10 @@ float quad_sdf_smooth(float2 point, Bounds_ScaledPixels bounds,
 // zero at the sides instead of jumping to 1 / radius.
 SmoothCorner smooth_corner(float corner_radius, float corner_smoothing,
                            float2 half_size) {
-    float2 extent = max(float2(corner_radius),
-                        min(float2(corner_radius * (1.0 + corner_smoothing)),
-                            half_size));
-    float midpoint = (1.0 - M_SQRT1_2_F) * corner_radius /
-                     sqrt(extent.x * extent.y);
+    float extent = min(corner_radius * (1.0 + corner_smoothing), min(half_size.x, half_size.y));
+    float midpoint = (1.0 - M_SQRT1_2_F) * corner_radius / extent;
     SmoothCorner corner;
-    corner.extent = extent;
+    corner.extent = float2(extent);
     corner.exponent = M_LN2_F / -log(1.0 - midpoint);
     return corner;
 }

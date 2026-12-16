@@ -5030,8 +5030,10 @@ impl Window {
         // A smoothed corner's curve stays outside the circular arc of its full extent.
         let extent = |radius: ScaledPixels| {
             if quad.corner_smoothing > 0. {
-                let room = size.width.max(size.height) / 2.;
-                (radius * (1. + quad.corner_smoothing)).min(room).max(radius)
+                let room = size.width.min(size.height) / 2.;
+                (radius * (1. + quad.corner_smoothing))
+                    .min(room)
+                    .max(radius)
             } else {
                 radius
             }

@@ -375,7 +375,7 @@ fn quad_sdf_smooth(point: vec2<f32>, bounds: Bounds, corner_radii: Corners, corn
     let center_to_point = point - center;
     let corner_radius = pick_corner_radius(center_to_point, corner_radii);
     let corner_to_point = abs(center_to_point) - half_size;
-    if (corner_smoothing <= 0.0 || corner_radius == 0.0) {
+    if (corner_smoothing <= 0.0 || corner_radius <= 0.0 || corner_radius >= min(half_size.x, half_size.y)) {
         return quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
     }
     let corner = smooth_corner(corner_radius, corner_smoothing, half_size);
@@ -392,10 +392,9 @@ struct SmoothCorner {
 // point the circular corner passes at 45 degrees. Its curvature rises from zero
 // at the sides instead of jumping to 1 / radius.
 fn smooth_corner(corner_radius: f32, corner_smoothing: f32, half_size: vec2<f32>) -> SmoothCorner {
-    let extent = max(vec2<f32>(corner_radius),
-                     min(vec2<f32>(corner_radius * (1.0 + corner_smoothing)), half_size));
-    let midpoint = (1.0 - M_SQRT1_2_F) * corner_radius / sqrt(extent.x * extent.y);
-    return SmoothCorner(extent, M_LN2_F / -log(1.0 - midpoint));
+    let extent = min(corner_radius * (1.0 + corner_smoothing), min(half_size.x, half_size.y));
+    let midpoint = (1.0 - M_SQRT1_2_F) * corner_radius / extent;
+    return SmoothCorner(vec2<f32>(extent), M_LN2_F / -log(1.0 - midpoint));
 }
 
 // Signed distance to a superellipse corner whose center is at the origin, with
@@ -672,7 +671,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     // How far the nearest corner's curve reaches along each side, and the
     // superellipse exponent of a smoothed corner.
-    let smoothed = quad.corner_smoothing > 0.0 && corner_radius > 0.0;
+    let smoothed = quad.corner_smoothing > 0.0 && corner_radius > 0.0 && corner_radius < min(half_size.x, half_size.y);
     var corner_extent = vec2<f32>(corner_radius);
     var corner_exponent = 2.0;
     if (smoothed) {

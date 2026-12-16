@@ -2653,6 +2653,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn smoothing_preserves_capsules_and_circles_but_changes_panel_corners() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut render = |width, height, radius: f32, smoothing| {
+            let mut scene = Scene::default();
+            let mut quad = solid_quad(0., 0., width as f32, height as f32, gpui::red());
+            quad.corner_radii = Corners::all(radius.into());
+            quad.corner_smoothing = smoothing;
+            scene.insert_primitive(quad);
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(width, height))
+        };
+        for (width, height, radius) in [(200, 36, 18.), (22, 38, 11.), (22, 22, 11.)] {
+            let circular = render(width, height, radius, 0.)?;
+            let smoothed = render(width, height, radius, 0.6)?;
+            assert!(circular == smoothed, "{width}×{height} changed");
+        }
+        for (width, height, radius) in [(200, 36, 14.), (200, 120, 20.)] {
+            let circular = render(width, height, radius, 0.)?;
+            let smoothed = render(width, height, radius, 0.6)?;
+            assert!(circular != smoothed, "{width}×{height} lost smoothing");
+            for x in 0..height as u32 / 2 {
+                for y in 0..x {
+                    assert_pixel(&smoothed, x, y, smoothed.get_pixel(y, x).0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut scene = Scene::default();
