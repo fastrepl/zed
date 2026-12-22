@@ -552,32 +552,16 @@ impl LineLayout {
                 is_collapsed[ix] = true;
             }
         }
-        let is_clamped = rows.len() == max_rows;
-        rows.push(row_start..order.len());
-        let (mut layout, mut boundaries) = self.arrange_rows(
+        // The text that doesn't fit on the last allowed row isn't painted. Its end would
+        // otherwise show in the space the row has left.
+        if rows.len() < max_rows {
+            rows.push(row_start..order.len());
+        }
+        Some(self.arrange_rows(
             &clusters,
             rows.into_iter().map(|row| order[row].to_vec()),
             |ix| is_collapsed[ix],
-        );
-        // The text that doesn't fit stays on the last row, past the wrap width. Next to the text
-        // that does fit, its end would show in the space the row has left.
-        if is_clamped && let Some(overflow) = boundaries.pop() {
-            let x_of = |at: &WrapBoundary| layout.runs[at.run_ix].glyphs[at.glyph_ix].position.x;
-            let row_x = boundaries.last().map_or(Pixels::ZERO, x_of);
-            let gap = (row_x + wrap_width - x_of(&overflow)).max(Pixels::ZERO);
-            for (run_ix, run) in layout.runs.iter_mut().enumerate().skip(overflow.run_ix) {
-                let first = if run_ix == overflow.run_ix {
-                    overflow.glyph_ix
-                } else {
-                    0
-                };
-                for glyph in &mut run.glyphs[first..] {
-                    glyph.position.x += gap;
-                }
-            }
-            layout.width += gap;
-        }
-        Some((layout, boundaries))
+        ))
     }
 
     fn compute_wrap_boundaries(
@@ -1517,9 +1501,9 @@ mod tests {
         let text = "אב גד הו";
         let layout = reordered_layout(text, &[12, 10, 9, 7, 5, 4, 2, 0]);
         for (max_lines, boundaries, expected) in [
-            (None, 2, [4, 2, 0, 9, 7, 5, 12, 10]),
-            (Some(2), 1, [4, 2, 0, 9, 7, 5, 12, 10]),
-            (Some(1), 0, [4, 2, 0, 12, 10, 9, 7, 5]),
+            (None, 2, &[4, 2, 0, 9, 7, 5, 12, 10][..]),
+            (Some(2), 1, &[4, 2, 0, 9, 7, 5]),
+            (Some(1), 0, &[4, 2, 0]),
         ] {
             let (layout, wrap_boundaries) =
                 layout.wrap_reordered(text, px(30.), max_lines).unwrap();
@@ -1531,6 +1515,18 @@ mod tests {
                     .map(|glyph| glyph.index)
                     .collect::<Vec<_>>(),
                 expected
+            );
+            assert_eq!(layout.width, px(20. * (boundaries + 1) as f32));
+            let line = WrappedLineLayout {
+                unwrapped_layout: Arc::new(layout),
+                wrap_boundaries,
+                wrap_width: Some(px(30.)),
+            };
+            let rows = line.rows();
+            assert_eq!(rows[boundaries].bytes.end, text.len());
+            assert_eq!(
+                line.x_for_index_in_row(&rows[boundaries], rows[boundaries].bytes.start),
+                px(20.)
             );
         }
 
@@ -1544,7 +1540,7 @@ mod tests {
                 .iter()
                 .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
                 .collect::<Vec<_>>(),
-            [(2, 0.), (0, 10.), (6, 25.), (4, 35.)]
+            [(2, 0.), (0, 10.)]
         );
     }
 
