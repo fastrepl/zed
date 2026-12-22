@@ -744,13 +744,22 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
         );
+        let line_is_rtl = line.rtl;
+        // Even a single partial span can split a word from the default attributes.
+        if attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()))
+        {
+            order_runs_in_rtl_words(&mut line);
+        }
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -764,7 +773,7 @@ impl CosmicTextSystemState {
             cosmic_text::Hinting::Disabled,
         );
 
-        let Some(layout) = layout_lines.first() else {
+        let Some(mut layout) = layout_lines.pop() else {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
@@ -774,6 +783,17 @@ impl CosmicTextSystemState {
                 len: text.len(),
             };
         };
+
+        if line_is_rtl {
+            // cosmic-text lays a right-to-left line out from its right edge, so its glyphs come
+            // back in right-to-left order. GPUI's wrapping and painting expect visual order,
+            // left to right, as DirectWrite and Core Text return. Reverse the clusters, keeping
+            // each cluster's glyphs in order.
+            layout.glyphs.reverse();
+            for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
+                cluster.reverse();
+            }
+        }
 
         let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
             self.missing_glyphs(
@@ -921,6 +941,27 @@ impl CosmicTextSystemState {
             FallbackFontClass::Monospace
         } else {
             FallbackFontClass::Proportional
+        }
+    }
+}
+
+/// cosmic-text 0.19 appends runs in source order even though each RTL run is shaped in visual
+/// order. Repair this before layout assigns positions. Remove this workaround once we use a
+/// version of cosmic-text that fixes <https://github.com/pop-os/cosmic-text/issues/564>.
+fn order_runs_in_rtl_words(line: &mut ShapeLine) {
+    for span in &mut line.spans {
+        if !span.level.is_rtl() {
+            continue;
+        }
+        for word in &mut span.words {
+            // ShapeSpan reverses each word on RTL lines. Restore that order across runs,
+            // keeping glyphs with the same cluster start together.
+            if line.rtl {
+                word.glyphs.sort_by_key(|glyph| glyph.start);
+            } else {
+                word.glyphs
+                    .sort_by_key(|glyph| std::cmp::Reverse(glyph.start));
+            }
         }
     }
 }
@@ -1529,6 +1570,82 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    fn painted_indices(layout: &LineLayout) -> Vec<usize> {
+        let mut indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect::<Vec<_>>();
+        indices.dedup();
+        indices
+    }
+
+    #[test]
+    fn layout_line_returns_glyphs_from_left_to_right() -> Result<()> {
+        let text_system = text_system()?;
+        for (text, expected) in [
+            ("אב גד", vec![7, 5, 4, 2, 0]),
+            ("אב ab", vec![5, 6, 4, 2, 0]),
+            ("ab אב", vec![0, 1, 2, 5, 3]),
+            ("\u{200f}ab אב", vec![8, 6, 5, 3, 4, 0]),
+        ] {
+            let layout = layout_text(&text_system, text)?;
+            assert_eq!(painted_indices(&layout), expected, "{text:?}");
+            let positions = layout.runs.iter().flat_map(|run| &run.glyphs);
+            assert!(
+                positions.map(|glyph| glyph.position.x).is_sorted(),
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn font_changes_keep_the_order_of_a_right_to_left_word() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let text = "אבגד";
+        let runs = [("IBM Plex Sans", 4), ("Lilex", 4)].map(|(family, len)| FontRun {
+            len,
+            font_id: text_system.font_id(&gpui::font(family)).unwrap(),
+        });
+        let layout = text_system.layout_line(text, gpui::px(14.0), &runs);
+        assert_eq!(painted_indices(&layout), [6, 4, 2, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn right_to_left_paragraphs_wrap_in_reading_order() -> Result<()> {
+        let platform_text_system = Arc::new(text_system()?);
+        let text_system =
+            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform_text_system)));
+        let width = gpui::px(120.);
+        for text in [
+            "אבג דהו זחט יכל מנס עפצ קרש תאב",
+            "12 אבג Acme 2.0 דהו זחט (abc) יכל",
+            "\u{200f}Acme אבג דהו זחט יכל מנס",
+        ] {
+            let runs = [gpui::TextRun {
+                len: text.len(),
+                font: gpui::font("IBM Plex Sans"),
+                ..Default::default()
+            }];
+            let lines =
+                text_system.shape_text(text.into(), gpui::px(14.), &runs, Some(width), None)?;
+            let line = &lines[0];
+            let rows = line.rows();
+            assert!(rows.len() > 1, "{text:?} should wrap");
+            let mut start = 0;
+            for row in &rows {
+                assert_eq!(row.bytes.start, start, "{text:?}");
+                assert!(row.x.end - row.x.start <= width, "{text:?}");
+                start = row.bytes.end;
+            }
+            assert_eq!(start, text.len());
+        }
         Ok(())
     }
 
