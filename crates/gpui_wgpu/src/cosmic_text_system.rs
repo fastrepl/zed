@@ -2,7 +2,8 @@ use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeSpan, Stretch,
+    Style, Weight,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
@@ -760,6 +761,7 @@ impl CosmicTextSystemState {
         {
             order_runs_in_rtl_words(&mut line);
         }
+        keep_leading_opposite_span(&mut line);
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -964,6 +966,34 @@ fn order_runs_in_rtl_words(line: &mut ShapeLine) {
             }
         }
     }
+}
+
+/// When a line doesn't wrap, cosmic-text 0.19 leaves out its first span if that span runs
+/// against the line's direction, such as a number that starts a right-to-left line. Put an
+/// empty span that follows the line's direction in front of it, so that it is no longer first.
+/// Remove this workaround once we use a version of cosmic-text that includes
+/// <https://github.com/pop-os/cosmic-text/pull/514>.
+fn keep_leading_opposite_span(line: &mut ShapeLine) {
+    if line
+        .spans
+        .first()
+        .is_none_or(|span| span.level.is_rtl() == line.rtl)
+    {
+        return;
+    }
+    let level = if line.rtl {
+        unicode_bidi::Level::rtl()
+    } else {
+        unicode_bidi::Level::ltr()
+    };
+    line.spans.insert(
+        0,
+        ShapeSpan {
+            level,
+            words: Vec::new(),
+            decoration_spans: Vec::new(),
+        },
+    );
 }
 
 #[inline(always)]
@@ -1590,6 +1620,8 @@ mod tests {
             ("אב גד", vec![7, 5, 4, 2, 0]),
             ("אב ab", vec![5, 6, 4, 2, 0]),
             ("ab אב", vec![0, 1, 2, 5, 3]),
+            ("12 אב", vec![5, 3, 2, 0, 1]),
+            ("12 אב ab", vec![8, 9, 7, 5, 3, 2, 0, 1]),
             ("\u{200f}ab אב", vec![8, 6, 5, 3, 4, 0]),
         ] {
             let layout = layout_text(&text_system, text)?;
