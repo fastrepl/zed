@@ -131,6 +131,7 @@ impl LineLayout {
         for ix in 1..clusters.len() {
             let start = clusters[ix].x.start.max(clusters[ix - 1].x.start);
             clusters[ix].x.start = start;
+            clusters[ix].x.end = clusters[ix].x.end.max(start);
             clusters[ix - 1].x.end = start;
         }
         clusters
@@ -506,13 +507,21 @@ impl LineLayout {
             .rposition(|&ix| !is_whitespace(ix))
             .map_or(0, |last| last + 1);
 
+        // When used line_clamp, we should limit the number of lines.
+        let max_rows = max_lines.map_or(usize::MAX, |max_lines| max_lines.max(1));
         let mut rows = Vec::new();
         let mut row_start = 0;
         let mut row_width = Pixels::ZERO;
         let mut candidate = None;
         for (position, &ix) in order.iter().enumerate() {
+            if rows.len() == max_rows {
+                break;
+            }
             let cluster = &clusters[ix];
-            if position > row_start && breaks.binary_search(&cluster.index).is_ok() {
+            let is_row_blank = order[row_start..position]
+                .iter()
+                .all(|&ix| is_whitespace(ix));
+            if !is_row_blank && breaks.binary_search(&cluster.index).is_ok() {
                 candidate = Some((position, row_width));
             }
             let mut width_before = row_width;
@@ -520,7 +529,7 @@ impl LineLayout {
             if position < text_end && is_whitespace(ix) {
                 continue;
             }
-            while row_width > wrap_width && position > row_start {
+            while row_width > wrap_width && position > row_start && rows.len() < max_rows {
                 let (next_start, consumed) = candidate.take().unwrap_or((position, width_before));
                 rows.push(row_start..next_start);
                 row_start = next_start;
@@ -535,8 +544,7 @@ impl LineLayout {
         // The space a row was broken at would otherwise show as an indent on a right-to-left
         // row, or as a gap where the direction changes.
         let mut is_collapsed = vec![false; clusters.len()];
-        let wrapped_rows = max_lines.map_or(rows.len(), |max_lines| max_lines.saturating_sub(1));
-        for row in rows.iter().take(wrapped_rows) {
+        for row in &rows {
             for &ix in order[row.clone()].iter().rev() {
                 if !is_whitespace(ix) {
                     break;
@@ -544,16 +552,30 @@ impl LineLayout {
                 is_collapsed[ix] = true;
             }
         }
+        let is_clamped = rows.len() == max_rows;
         rows.push(row_start..order.len());
-        let (layout, mut boundaries) = self.arrange_rows(
+        let (mut layout, mut boundaries) = self.arrange_rows(
             &clusters,
             rows.into_iter().map(|row| order[row].to_vec()),
             |ix| is_collapsed[ix],
         );
-        // When used line_clamp, we should limit the number of lines. The text that doesn't fit
-        // stays on the last row, after the text that does.
-        if let Some(max_lines) = max_lines {
-            boundaries.truncate(max_lines.saturating_sub(1));
+        // The text that doesn't fit stays on the last row, past the wrap width. Next to the text
+        // that does fit, its end would show in the space the row has left.
+        if is_clamped && let Some(overflow) = boundaries.pop() {
+            let x_of = |at: &WrapBoundary| layout.runs[at.run_ix].glyphs[at.glyph_ix].position.x;
+            let row_x = boundaries.last().map_or(Pixels::ZERO, x_of);
+            let gap = (row_x + wrap_width - x_of(&overflow)).max(Pixels::ZERO);
+            for (run_ix, run) in layout.runs.iter_mut().enumerate().skip(overflow.run_ix) {
+                let first = if run_ix == overflow.run_ix {
+                    overflow.glyph_ix
+                } else {
+                    0
+                };
+                for glyph in &mut run.glyphs[first..] {
+                    glyph.position.x += gap;
+                }
+            }
+            layout.width += gap;
         }
         Some((layout, boundaries))
     }
@@ -1468,6 +1490,12 @@ mod tests {
                 25.,
                 vec![vec![(4, 0.), (2, 0.), (0, 10.)], vec![(7, 0.), (5, 10.)]],
             ),
+            (
+                "  אב",
+                vec![4, 2, 1, 0],
+                35.,
+                vec![vec![(2, 0.), (1, 10.), (0, 20.)], vec![(4, 0.)]],
+            ),
         ] {
             let line = wrap_reordered(text, &indices, wrap_width);
             assert_eq!(painted_rows(&line), expected, "{text:?}");
@@ -1488,21 +1516,36 @@ mod tests {
     fn test_wrap_right_to_left_text_stops_at_the_last_allowed_row() {
         let text = "אב גד הו";
         let layout = reordered_layout(text, &[12, 10, 9, 7, 5, 4, 2, 0]);
-        for (max_lines, boundaries, width) in [(None, 2, 60.), (Some(2), 1, 70.), (Some(1), 0, 80.)]
-        {
+        for (max_lines, boundaries, expected) in [
+            (None, 2, [4, 2, 0, 9, 7, 5, 12, 10]),
+            (Some(2), 1, [4, 2, 0, 9, 7, 5, 12, 10]),
+            (Some(1), 0, [4, 2, 0, 12, 10, 9, 7, 5]),
+        ] {
             let (layout, wrap_boundaries) =
                 layout.wrap_reordered(text, px(30.), max_lines).unwrap();
             assert_eq!(wrap_boundaries.len(), boundaries);
-            assert_eq!(layout.width, px(width));
             assert_eq!(
                 layout.runs[0]
                     .glyphs
                     .iter()
                     .map(|glyph| glyph.index)
                     .collect::<Vec<_>>(),
-                [4, 2, 0, 9, 7, 5, 12, 10]
+                expected
             );
         }
+
+        let text = "אבגד";
+        let layout = reordered_layout(text, &[6, 4, 2, 0]);
+        let (layout, wrap_boundaries) = layout.wrap_reordered(text, px(25.), Some(1)).unwrap();
+        assert!(wrap_boundaries.is_empty());
+        assert_eq!(
+            layout.runs[0]
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
+                .collect::<Vec<_>>(),
+            [(2, 0.), (0, 10.), (6, 25.), (4, 35.)]
+        );
     }
 
     #[test]
