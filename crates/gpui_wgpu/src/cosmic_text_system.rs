@@ -2,7 +2,8 @@ use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Shaping,
+    Stretch, Style, Weight,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
@@ -19,6 +20,7 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -744,13 +746,14 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
             &attrs_list,
-            cosmic_text::Shaping::Advanced,
+            Shaping::Advanced,
             4,
         );
+        shape_scripts_separately(&mut self.font_system, text, &attrs_list, &mut line);
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -923,6 +926,86 @@ impl CosmicTextSystemState {
             FallbackFontClass::Proportional
         }
     }
+}
+
+/// cosmic-text 0.19 shapes a whole word with the script of its first letter, so a Telugu ending on a
+/// Latin word loses its vowel widths and an Odia one its vowel order. Shape each script of such a
+/// word again on its own. The text, its byte indices and its line breaks stay the same.
+fn shape_scripts_separately(
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs_list: &AttrsList,
+    line: &mut ShapeLine,
+) {
+    if text.is_ascii() {
+        return;
+    }
+    for span in line.spans.iter_mut().filter(|span| !span.level.is_rtl()) {
+        for word in &mut span.words {
+            let Some(start) = word.glyphs.iter().map(|glyph| glyph.start).min() else {
+                continue;
+            };
+            let end = word
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.end)
+                .max()
+                .unwrap_or(start);
+            let scripts = script_ranges(&text[start..end]);
+            if scripts.len() < 2 {
+                continue;
+            }
+            word.glyphs.clear();
+            for range in scripts {
+                let range = start + range.start..start + range.end;
+                let piece = ShapeWord::new(
+                    font_system,
+                    text,
+                    attrs_list,
+                    range,
+                    span.level,
+                    word.blank,
+                    Shaping::Advanced,
+                );
+                word.glyphs.extend(piece.glyphs);
+            }
+            if line.rtl {
+                word.glyphs.reverse();
+            }
+        }
+    }
+}
+
+/// Splits text where its script changes. Punctuation, digits and marks stay with the letters before
+/// them. Latin, Greek, Cyrillic, Chinese and Japanese stay together, because they need no shaping
+/// rules of their own.
+fn script_ranges(text: &str) -> SmallVec<[Range<usize>; 2]> {
+    let mut ranges = SmallVec::new();
+    let mut start = 0;
+    let mut current = None;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let script = grapheme
+            .chars()
+            .find_map(|character| match character.script() {
+                Script::Common | Script::Inherited | Script::Unknown => None,
+                Script::Greek
+                | Script::Cyrillic
+                | Script::Han
+                | Script::Hiragana
+                | Script::Katakana
+                | Script::Bopomofo => Some(Script::Latin),
+                script => Some(script),
+            });
+        if script.is_some() && script != current {
+            if current.is_some() {
+                ranges.push(start..index);
+                start = index;
+            }
+            current = script;
+        }
+    }
+    ranges.push(start..text.len());
+    ranges
 }
 
 #[inline(always)]
@@ -1394,6 +1477,86 @@ mod tests {
         Ok(())
     }
 
+    /// IBM Plex Sans with its Latin outlines standing in for Indic letters, and without the tables
+    /// that make the shaper treat every script as Latin. No bundled font covers an Indic script.
+    fn indic_font() -> Vec<u8> {
+        let mut font = IBM_PLEX.to_vec();
+        let groups = [
+            (0x20u32, 0x7eu32, 3u32),
+            (0x0980, 0x09ff, 100),
+            (0x0b00, 0x0b7f, 228),
+            (0x0c00, 0x0c7f, 356),
+        ];
+        let mut cmap = Vec::new();
+        for value in [0u16, 1, 3, 10] {
+            cmap.extend(value.to_be_bytes());
+        }
+        cmap.extend(12u32.to_be_bytes());
+        cmap.extend(12u16.to_be_bytes());
+        cmap.extend(0u16.to_be_bytes());
+        for value in [16 + 12 * groups.len() as u32, 0, groups.len() as u32] {
+            cmap.extend(value.to_be_bytes());
+        }
+        for (first, last, glyph) in groups {
+            for value in [first, last, glyph] {
+                cmap.extend(value.to_be_bytes());
+            }
+        }
+
+        let cmap_offset = (font.len() as u32).to_be_bytes();
+        let table_count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        for record in font[12..12 + 16 * table_count].chunks_exact_mut(16) {
+            match &record[..4] {
+                b"cmap" => {
+                    record[8..12].copy_from_slice(&cmap_offset);
+                    record[12..16].copy_from_slice(&(cmap.len() as u32).to_be_bytes());
+                }
+                b"GDEF" | b"GPOS" | b"GSUB" => record[0] = b'x',
+                _ => {}
+            }
+        }
+        font.extend(cmap);
+        font
+    }
+
+    #[test]
+    fn each_script_in_a_word_is_shaped_with_its_own_rules() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Owned(indic_font())])?;
+        for (first, second) in [
+            ("Pro", "లోని"),
+            ("“Northwind”", "లో"),
+            ("Anarlog", "লৈ"),
+            ("Anarlog", "ରେ"),
+        ] {
+            let glyphs = |text: &str, index_offset: usize, x_offset: Pixels| -> Result<_> {
+                let layout = layout_text(&text_system, text)?;
+                let glyphs = layout
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter())
+                    .map(|glyph| {
+                        (
+                            glyph.id,
+                            glyph.index + index_offset,
+                            (f32::from(glyph.position.x + x_offset) * 100.0).round(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ok((glyphs, layout.width))
+            };
+            let (mut expected, first_width) = glyphs(first, 0, Pixels::ZERO)?;
+            let (second_glyphs, second_width) = glyphs(second, first.len(), first_width)?;
+            expected.extend(second_glyphs);
+
+            let text = format!("{first}{second}");
+            let (actual, width) = glyphs(&text, 0, Pixels::ZERO)?;
+            assert_eq!(actual, expected, "{text}");
+            assert!((width - first_width - second_width).abs() < gpui::px(0.01));
+        }
+        Ok(())
+    }
+
     /// Mirrors the original crash: mixed-direction text reaching the shaper
     /// through `shape_text`, which only splits lines on `\n`.
     #[test]
@@ -1666,6 +1829,24 @@ mod tests {
             Err(row_end.index)
         );
         Ok(())
+    }
+
+    #[test]
+    fn words_are_split_where_shaping_rules_change() {
+        for (text, expected) in [
+            ("Proలోని", vec!["Pro", "లోని"]),
+            ("“Northwind”లో", vec!["“Northwind”", "లో"]),
+            ("ChatGPTয়ে।", vec!["ChatGPT", "য়ে।"]),
+            ("5ରେ", vec!["5ରେ"]),
+            ("ลงPro", vec!["ลง", "Pro"]),
+            ("e\u{301}లో\u{301}", vec!["e\u{301}", "లో\u{301}"]),
+            ("「設定」›「CRM」を", vec!["「設定」›「CRM」を"]),
+            ("Δx, µs и", vec!["Δx, µs и"]),
+        ] {
+            let ranges = script_ranges(text);
+            let pieces = ranges.iter().map(|range| &text[range.clone()]);
+            assert_eq!(pieces.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
